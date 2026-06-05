@@ -1,6 +1,19 @@
 name: VoiceShell macOS unsigned beta
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/mac-unsigned-beta.yml"
+      - "electron-builder*.json"
+      - "package.json"
+      - "package-lock.json"
+      - "main.js"
+      - "preload.js"
+      - "resources/**"
+      - "scripts/**"
+      - "src/**"
   workflow_dispatch:
     inputs:
       arch:
@@ -16,7 +29,7 @@ on:
 jobs:
   build-arm64:
     name: Build unsigned macOS arm64 beta
-    if: ${{ github.event.inputs.arch == 'arm64' || github.event.inputs.arch == 'both' }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.arch == 'arm64' || github.event.inputs.arch == 'both' }}
     runs-on: macos-15
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
