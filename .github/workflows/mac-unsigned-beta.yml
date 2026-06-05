@@ -1,0 +1,157 @@
+name: VoiceShell macOS unsigned beta
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Build target"
+        required: true
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - x64
+          - both
+
+jobs:
+  build-arm64:
+    name: Build unsigned macOS arm64 beta
+    if: ${{ github.event.inputs.arch == 'arm64' || github.event.inputs.arch == 'both' }}
+    runs-on: macos-15
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      TARGET_ARCH: arm64
+      VOICESHELL_ALLOW_RUNTIME_DOWNLOADS: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Ensure macOS optional native packages
+        run: |
+          npm install \
+            @rollup/rollup-darwin-arm64 \
+            @tailwindcss/oxide-darwin-arm64 \
+            lightningcss-darwin-arm64 \
+            --no-save
+
+      - name: Create VoiceShell beta runtime env
+        run: |
+          cat > .env <<'EOF'
+          VOICESHELL_VOXCPM_ENABLED=true
+          VOICESHELL_VOXCPM_SERVER=http://43.155.169.66:8788
+          VOICESHELL_REMOTE_ASR_ENABLED=true
+          VOICESHELL_REMOTE_ASR_STREAMING=true
+          VOICESHELL_VOXCPM_PLAY=false
+          VOICESHELL_ALLOW_RUNTIME_DOWNLOADS=false
+          EOF
+
+      - name: Compile macOS helper binaries
+        run: |
+          npm run compile:globe
+          npm run compile:fast-paste
+          npm run compile:text-monitor
+          npm run compile:media-remote
+          npm run compile:mic-listener
+          npm run compile:audio-tap
+
+      - name: Build renderer
+        run: npm run build:renderer
+
+      - name: Build unsigned app
+        run: npx electron-builder --mac --arm64 --config electron-builder.mac-unsigned.json --publish never
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release-artifacts
+          for f in dist/*.dmg dist/*.zip; do
+            [ -e "$f" ] || continue
+            cp "$f" "release-artifacts/VoiceShell_Mac_arm64_Unsigned_Beta_$(date +%Y%m%d)_$(basename "$f")"
+          done
+          ls -lh release-artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceShell_Mac_arm64_unsigned_beta
+          path: release-artifacts/*
+          retention-days: 14
+
+  build-x64:
+    name: Build unsigned macOS x64 beta
+    if: ${{ github.event.inputs.arch == 'x64' || github.event.inputs.arch == 'both' }}
+    runs-on: macos-15-intel
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      TARGET_ARCH: x64
+      VOICESHELL_ALLOW_RUNTIME_DOWNLOADS: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Ensure macOS optional native packages
+        run: |
+          npm install \
+            @rollup/rollup-darwin-x64 \
+            @tailwindcss/oxide-darwin-x64 \
+            lightningcss-darwin-x64 \
+            --no-save
+
+      - name: Create VoiceShell beta runtime env
+        run: |
+          cat > .env <<'EOF'
+          VOICESHELL_VOXCPM_ENABLED=true
+          VOICESHELL_VOXCPM_SERVER=http://43.155.169.66:8788
+          VOICESHELL_REMOTE_ASR_ENABLED=true
+          VOICESHELL_REMOTE_ASR_STREAMING=true
+          VOICESHELL_VOXCPM_PLAY=false
+          VOICESHELL_ALLOW_RUNTIME_DOWNLOADS=false
+          EOF
+
+      - name: Compile macOS helper binaries
+        run: |
+          npm run compile:globe
+          npm run compile:fast-paste
+          npm run compile:text-monitor
+          npm run compile:media-remote
+          npm run compile:mic-listener
+          npm run compile:audio-tap
+
+      - name: Build renderer
+        run: npm run build:renderer
+
+      - name: Build unsigned app
+        run: npx electron-builder --mac --x64 --config electron-builder.mac-unsigned.json --publish never
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release-artifacts
+          for f in dist/*.dmg dist/*.zip; do
+            [ -e "$f" ] || continue
+            cp "$f" "release-artifacts/VoiceShell_Mac_x64_Unsigned_Beta_$(date +%Y%m%d)_$(basename "$f")"
+          done
+          ls -lh release-artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceShell_Mac_x64_unsigned_beta
+          path: release-artifacts/*
+          retention-days: 14

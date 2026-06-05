@@ -1,0 +1,14 @@
+{
+  "extends": "./electron-builder.json",
+  "npmRebuild": true,
+  "mac": {
+    "target": ["dmg", "zip"],
+    "identity": null,
+    "notarize": false,
+    "hardenedRuntime": false,
+    "gatekeeperAssess": false,
+    "icon": "src/assets/icon.icns",
+    "category": "public.app-category.productivity"
+  },
+  "publish": null
+}

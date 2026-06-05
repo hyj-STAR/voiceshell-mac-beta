@@ -1,0 +1,1128 @@
+import React, { Suspense, useState, useEffect, useRef, useCallback } from "react";
+import { useTranslation } from "react-i18next";
+import { Button } from "./ui/button";
+import {
+  Bluetooth,
+  CheckCircle2,
+  Download,
+  Loader2,
+  PlugZap,
+  RefreshCw,
+  Volume2,
+  AlertTriangle,
+  Zap,
+  ChevronLeft,
+} from "lucide-react";
+import UpgradePrompt from "./UpgradePrompt";
+import PostMigrationOnboarding from "./PostMigrationOnboarding";
+import { ConfirmDialog, AlertDialog } from "./ui/dialog";
+import { useDialogs } from "../hooks/useDialogs";
+import { useHotkey } from "../hooks/useHotkey";
+import { useToast } from "./ui/useToast";
+import { useUpdater } from "../hooks/useUpdater";
+import { useSettings } from "../hooks/useSettings";
+import { useAuth } from "../hooks/useAuth";
+import { useUsage } from "../hooks/useUsage";
+import {
+  useTranscriptions,
+  initializeTranscriptions,
+  removeTranscription as removeFromStore,
+  updateTranscription as updateInStore,
+  clearTranscriptions as clearStore,
+} from "../stores/transcriptionStore";
+import { useSettingsStore } from "../stores/settingsStore";
+import {
+  useIsMeetingMode,
+  useIsNarrowWindow,
+  useMeetingRecordingStore,
+} from "../stores/meetingRecordingStore";
+import ControlPanelSidebar, { type ControlPanelView } from "./ControlPanelSidebar";
+import MeetingRecordingMount from "./MeetingRecordingMount";
+import MeetingRecordingPill from "./notes/MeetingRecordingPill";
+import WindowControls from "./WindowControls";
+import VoiceShellActivationCard from "./VoiceShellActivationCard";
+
+import { getCachedPlatform } from "../utils/platform";
+import { isAccessibilitySkipped } from "../utils/permissions";
+import {
+  setActiveNoteId,
+  setActiveFolderId,
+  useActiveNoteId,
+  initializeNotes,
+} from "../stores/noteStore";
+import { fetchProviders as fetchStreamingProviders } from "../stores/streamingProvidersStore";
+import HistoryView from "./HistoryView";
+import BackgroundActionToastListener from "./notes/BackgroundActionToastListener";
+import { syncService } from "../services/SyncService.js";
+import AcceptInvitationModal, {
+  consumePendingInvitationToken,
+  clearPendingInvitationToken,
+} from "./AcceptInvitationModal";
+import { WORKSPACES_ENABLED } from "../lib/features";
+
+const platform = getCachedPlatform();
+
+const VOICESHELL_HARDWARE_RE = /(ts\s*one\s*tip|twins?\s*1\s*tip|one\s*tip)/i;
+const BLUETOOTH_INPUT_RE =
+  /(ts\s*one|twins?|one\s*tip|bluetooth|hands-free|headset|earbuds|qcy|skyted|蓝牙|耳机)/i;
+
+function displayInputName(label?: string | null) {
+  const value = String(label || "")
+    .replace(/\uFFFD+/g, "")
+    .replace(/[^\x20-\x7E\u4e00-\u9fa5（）()：:\-_\s]/g, "")
+    .trim();
+  if (VOICESHELL_HARDWARE_RE.test(value)) return "TS One Tip";
+  return value;
+}
+
+const SettingsModal = React.lazy(() => import("./SettingsModal"));
+const ReferralModal = React.lazy(() => import("./ReferralModal"));
+const DictionaryView = React.lazy(() => import("./DictionaryView"));
+const CommandSearch = React.lazy(() => import("./CommandSearch"));
+
+export default function ControlPanel() {
+  const { t } = useTranslation();
+  const history = useTranscriptions();
+  const [isLoading, setIsLoading] = useState(true);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showUpgradePrompt, setShowUpgradePrompt] = useState(false);
+  const [showPostMigration, setShowPostMigration] = useState(false);
+  const [limitData, setLimitData] = useState<{ wordsUsed: number; limit: number } | null>(null);
+  const hasShownUpgradePrompt = useRef(false);
+  const [settingsSection, setSettingsSection] = useState<string | undefined>();
+  const [aiCTADismissed, setAiCTADismissed] = useState(
+    () => localStorage.getItem("aiCTADismissed") === "true"
+  );
+  const [showReferrals, setShowReferrals] = useState(false);
+  const [invitationToken, setInvitationToken] = useState<string | null>(null);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showCloudMigrationBanner, setShowCloudMigrationBanner] = useState(false);
+  const [activeView, setActiveView] = useState<ControlPanelView>("home");
+  const [voiceShellRuntime, setVoiceShellRuntime] = useState({
+    gatewayOnline: false,
+    gpuOnline: false,
+    streamingEnabled: false,
+    serverUrl: "",
+  });
+  const [inputDeviceStatus, setInputDeviceStatus] = useState({
+    loaded: false,
+    hasVoiceShellHardware: false,
+    hasBluetoothInput: false,
+    hardwarePaired: false,
+    hardwareInputReady: false,
+    label: "正在检测麦克风",
+    detail: "",
+  });
+  const isMeetingMode = useIsMeetingMode();
+  const isNarrowWindow = useIsNarrowWindow();
+  const activeNoteId = useActiveNoteId();
+  const isSidePanelLayout = isMeetingMode;
+  const recordingNoteId = useMeetingRecordingStore((s) => s.recordingNoteId);
+  const recordingFolderId = useMeetingRecordingStore((s) => s.recordingFolderId);
+  const [meetingRecordingRequest, setMeetingRecordingRequest] = useState<{
+    noteId: number;
+    folderId: number;
+    event: any;
+  } | null>(null);
+  const [gpuAccelAvailable, setGpuAccelAvailable] = useState<{ cuda: boolean; vulkan: boolean }>({
+    cuda: false,
+    vulkan: false,
+  });
+  const [gpuBannerDismissed, setGpuBannerDismissed] = useState(
+    () => localStorage.getItem("gpuBannerDismissedUnified") === "true"
+  );
+  const cloudMigrationProcessed = useRef(false);
+  const updateReadyToastShown = useRef(false);
+  const updateErrorToastShown = useRef<Error | null>(null);
+  const { hotkey } = useHotkey();
+  const { toast } = useToast();
+  const {
+    useLocalWhisper,
+    localTranscriptionProvider,
+    useCleanupModel,
+    setUseLocalWhisper,
+    setCloudTranscriptionMode,
+  } = useSettings();
+  const { isSignedIn, isLoaded: authLoaded, user } = useAuth();
+  const usage = useUsage();
+
+  const {
+    status: updateStatus,
+    downloadProgress,
+    isDownloading,
+    isInstalling,
+    downloadUpdate,
+    installUpdate,
+    error: updateError,
+  } = useUpdater();
+
+  const {
+    confirmDialog,
+    alertDialog,
+    showConfirmDialog,
+    showAlertDialog,
+    hideConfirmDialog,
+    hideAlertDialog,
+  } = useDialogs();
+
+  useEffect(() => {
+    (async () => {
+      try {
+        setIsLoading(true);
+        await initializeTranscriptions();
+      } catch {
+        showAlertDialog({
+          title: t("controlPanel.history.couldNotLoadTitle"),
+          description: t("controlPanel.history.couldNotLoadDescription"),
+        });
+      } finally {
+        setIsLoading(false);
+      }
+    })();
+  }, [showAlertDialog, t]);
+
+  useEffect(() => {
+    const { noteFilesEnabled, noteFilesPath } = useSettingsStore.getState();
+    if (!noteFilesEnabled) return;
+    window.electronAPI?.noteFilesSetEnabled?.(true, noteFilesPath || undefined, {
+      skipRebuild: true,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (platform !== "darwin") return;
+    window.electronAPI?.getPostMigrationState?.().then((state) => {
+      if (state?.justMigrated) setShowPostMigration(true);
+    });
+  }, []);
+
+  const dismissPostMigrationPermanently = useCallback(async () => {
+    await window.electronAPI?.markBundleMigrated?.();
+    setShowPostMigration(false);
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const mod = platform === "darwin" ? e.metaKey : e.ctrlKey;
+      if (mod && e.key === "k") {
+        e.preventDefault();
+        setShowSearch(true);
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        setShowSettings(true);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (updateStatus.updateDownloaded && !isDownloading) {
+      if (!updateReadyToastShown.current) {
+        updateReadyToastShown.current = true;
+        toast({
+          title: t("controlPanel.update.readyTitle"),
+          description: t("controlPanel.update.readyDescription"),
+          variant: "success",
+        });
+      }
+    } else {
+      updateReadyToastShown.current = false;
+    }
+  }, [updateStatus.updateDownloaded, isDownloading, toast, t]);
+
+  useEffect(() => {
+    if (updateError && updateError !== updateErrorToastShown.current) {
+      updateErrorToastShown.current = updateError;
+      toast({
+        title: t("controlPanel.update.problemTitle"),
+        description: t("controlPanel.update.problemDescription"),
+        variant: "destructive",
+      });
+    }
+    if (!updateError) {
+      updateErrorToastShown.current = null;
+    }
+  }, [updateError, toast, t]);
+
+  useEffect(() => {
+    const dispose = window.electronAPI?.onLimitReached?.(
+      (data: { wordsUsed: number; limit: number }) => {
+        if (!hasShownUpgradePrompt.current) {
+          hasShownUpgradePrompt.current = true;
+          setLimitData(data);
+          setShowUpgradePrompt(true);
+        } else {
+          toast({
+            title: t("controlPanel.limit.weeklyTitle"),
+            description: t("controlPanel.limit.weeklyDescription"),
+            duration: 5000,
+          });
+        }
+      }
+    );
+
+    return () => {
+      dispose?.();
+    };
+  }, [toast, t]);
+
+  useEffect(() => {
+    if (!usage?.isPastDue || !usage.hasLoaded) return;
+    if (sessionStorage.getItem("pastDueNotified")) return;
+    sessionStorage.setItem("pastDueNotified", "true");
+    toast({
+      title: t("controlPanel.billing.pastDueTitle"),
+      description: t("controlPanel.billing.pastDueDescription"),
+      variant: "destructive",
+      duration: 8000,
+    });
+  }, [usage?.isPastDue, usage?.hasLoaded, toast, t]);
+
+  useEffect(() => {
+    if (!WORKSPACES_ENABLED) return;
+    const unsubscribe = window.electronAPI?.onWorkspaceInvitationToken?.((token) => {
+      setInvitationToken(token);
+    });
+    return () => unsubscribe?.();
+  }, []);
+
+  useEffect(() => {
+    if (!WORKSPACES_ENABLED || !authLoaded || !isSignedIn) return;
+    const pending = consumePendingInvitationToken();
+    if (pending) {
+      setInvitationToken(pending);
+      clearPendingInvitationToken();
+    }
+  }, [authLoaded, isSignedIn]);
+
+  useEffect(() => {
+    if (!authLoaded || !isSignedIn || cloudMigrationProcessed.current) return;
+    const isPending = localStorage.getItem("pendingCloudMigration") === "true";
+    const alreadyShown = localStorage.getItem("cloudMigrationShown") === "true";
+    if (!isPending || alreadyShown) return;
+
+    cloudMigrationProcessed.current = true;
+    setUseLocalWhisper(false);
+    setCloudTranscriptionMode("openwhispr");
+    localStorage.removeItem("pendingCloudMigration");
+    setShowCloudMigrationBanner(true);
+  }, [authLoaded, isSignedIn, setUseLocalWhisper, setCloudTranscriptionMode]);
+
+  useEffect(() => {
+    if (platform === "darwin" || gpuBannerDismissed) return;
+    const detect = async () => {
+      const results = { cuda: false, vulkan: false };
+      if (useLocalWhisper && localTranscriptionProvider === "whisper") {
+        try {
+          const status = await window.electronAPI?.getCudaWhisperStatus?.();
+          if (status?.gpuInfo.hasNvidiaGpu && !status.downloaded) results.cuda = true;
+        } catch {}
+      }
+      if (useCleanupModel) {
+        try {
+          const [gpu, vulkan] = await Promise.all([
+            window.electronAPI?.detectVulkanGpu?.(),
+            window.electronAPI?.getLlamaVulkanStatus?.(),
+          ]);
+          if (gpu?.available && !vulkan?.downloaded) results.vulkan = true;
+        } catch {}
+      }
+      setGpuAccelAvailable(results);
+    };
+    detect();
+  }, [useLocalWhisper, localTranscriptionProvider, useCleanupModel, gpuBannerDismissed]);
+
+  useEffect(() => {
+    const drain = async () => {
+      const data = await window.electronAPI?.getPendingMeetingNoteNavigation?.();
+      if (!data) return;
+      setActiveFolderId(data.folderId);
+      setActiveNoteId(data.noteId);
+      setActiveView("home");
+      setMeetingRecordingRequest({
+        noteId: data.noteId,
+        folderId: data.folderId,
+        event: data.event,
+      });
+      initializeNotes(null, 50, data.folderId);
+      if (
+        data.trigger === "hotkey" &&
+        useSettingsStore.getState().meetingHotkeyLayoutMode === "side-panel"
+      ) {
+        window.electronAPI?.snapToMeetingMode?.();
+      }
+    };
+    drain();
+    const cleanup = window.electronAPI?.onMeetingNoteNavigationPending?.(drain);
+    return () => cleanup?.();
+  }, []);
+
+  useEffect(() => {
+    const cleanup = window.electronAPI?.onNavigateToNote?.((data) => {
+      if (data.folderId) {
+        setActiveFolderId(data.folderId);
+        initializeNotes(null, 50, data.folderId);
+      }
+      setActiveNoteId(data.noteId);
+      setActiveView("home");
+    });
+    return () => cleanup?.();
+  }, []);
+
+  useEffect(() => {
+    const cleanup = window.electronAPI?.onShowSettings?.(() => {
+      setShowSettings(true);
+    });
+    return () => cleanup?.();
+  }, []);
+
+  // When accessibility is missing on macOS, open the permissions settings page
+  useEffect(() => {
+    const cleanup = window.electronAPI?.onAccessibilityMissing?.(async () => {
+      if (isAccessibilitySkipped()) return;
+      const migration = await window.electronAPI?.getPostMigrationState?.();
+      if (migration?.justMigrated) return;
+      setSettingsSection("privacyData");
+      setShowSettings(true);
+      toast({
+        title: t("controlPanel.accessibilityMissing.title"),
+        description: t("controlPanel.accessibilityMissing.description"),
+        duration: 10000,
+      });
+    });
+    return () => cleanup?.();
+  }, [toast, t]);
+
+  useEffect(() => {
+    syncService.syncAll().catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    fetchStreamingProviders();
+  }, []);
+
+  const refreshVoiceShellRuntime = useCallback(async () => {
+    try {
+      const [config, health] = await Promise.all([
+        window.electronAPI?.voiceshellVoxcpmConfig?.(),
+        window.electronAPI?.voiceshellVoxcpmHealth?.().catch(() => null),
+      ]);
+      const healthData = health?.data || health || {};
+      setVoiceShellRuntime({
+        gatewayOnline: !!(health?.success || healthData.ok || healthData.db_ok),
+        gpuOnline: !!healthData.upstream_ok,
+        streamingEnabled: !!config?.remoteAsrStreamingEnabled,
+        serverUrl: config?.baseUrl || "",
+      });
+    } catch {
+      setVoiceShellRuntime((current) => ({
+        ...current,
+        gatewayOnline: false,
+        gpuOnline: false,
+      }));
+    }
+  }, []);
+
+  const refreshInputDeviceStatus = useCallback(async () => {
+    const systemHardware = await window.electronAPI?.voiceshellHardwareStatus?.().catch(() => null);
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      setInputDeviceStatus({
+        loaded: true,
+        hasVoiceShellHardware: !!systemHardware?.paired,
+        hasBluetoothInput: !!systemHardware?.paired,
+        hardwarePaired: !!systemHardware?.paired,
+        hardwareInputReady: !!systemHardware?.audioInputReady,
+        label: systemHardware?.label || "无法检测输入设备",
+        detail: systemHardware?.detail || "当前环境没有暴露麦克风列表",
+      });
+      return;
+    }
+
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((device) => device.kind === "audioinput");
+      const namedInputs = inputs.filter((device) => device.label);
+      const hardware = namedInputs.find((device) => VOICESHELL_HARDWARE_RE.test(device.label));
+      const bluetooth = hardware || namedInputs.find((device) => BLUETOOTH_INPUT_RE.test(device.label));
+      const fallback = namedInputs[0];
+      const systemLabel =
+        systemHardware?.paired || systemHardware?.audioEndpointPresent ? systemHardware.label : "";
+      const systemDetail =
+        systemHardware?.paired || systemHardware?.audioEndpointPresent ? systemHardware.detail : "";
+      setInputDeviceStatus({
+        loaded: true,
+        hasVoiceShellHardware: !!hardware || !!systemHardware?.paired,
+        hasBluetoothInput: !!bluetooth || !!systemHardware?.paired,
+        hardwarePaired: !!systemHardware?.paired,
+        hardwareInputReady: !!hardware || !!systemHardware?.audioInputReady,
+        label: hardware
+          ? "TS One Tip 输入可用"
+          : systemLabel
+            ? systemLabel
+            : bluetooth
+            ? "蓝牙输入可用"
+            : inputs.length
+              ? "使用系统麦克风"
+              : "未检测到麦克风",
+        detail:
+          hardware
+            ? "TS One Tip 麦克风输入"
+            : systemDetail ||
+              displayInputName(bluetooth?.label) ||
+              displayInputName(fallback?.label) ||
+              (inputs.length ? `${inputs.length} 个输入设备，授权后可显示名称` : "请先连接设备"),
+      });
+    } catch {
+      setInputDeviceStatus({
+        loaded: true,
+        hasVoiceShellHardware: !!systemHardware?.paired,
+        hasBluetoothInput: !!systemHardware?.paired,
+        hardwarePaired: !!systemHardware?.paired,
+        hardwareInputReady: !!systemHardware?.audioInputReady,
+        label: systemHardware?.label || "麦克风检测失败",
+        detail: systemHardware?.detail || "请检查 Windows 麦克风权限",
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshVoiceShellRuntime();
+    refreshInputDeviceStatus();
+    const timer = window.setInterval(() => {
+      refreshVoiceShellRuntime();
+      refreshInputDeviceStatus();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [refreshInputDeviceStatus, refreshVoiceShellRuntime]);
+
+  const handleMeetingRecordingRequestHandled = useCallback(
+    () => setMeetingRecordingRequest(null),
+    []
+  );
+
+  const handleExitMeetingMode = useCallback(() => {
+    window.electronAPI?.restoreFromMeetingMode?.();
+  }, []);
+
+  const copyToClipboard = useCallback(
+    async (text: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast({
+          title: t("controlPanel.history.copiedTitle"),
+          description: t("controlPanel.history.copiedDescription"),
+          variant: "success",
+          duration: 2000,
+        });
+      } catch (err) {
+        toast({
+          title: t("controlPanel.history.couldNotCopyTitle"),
+          description: t("controlPanel.history.couldNotCopyDescription"),
+          variant: "destructive",
+        });
+      }
+    },
+    [toast, t]
+  );
+
+  const pasteToCursor = useCallback(
+    async (text: string) => {
+      try {
+        await window.electronAPI?.pasteText?.(text, {
+          restoreClipboard: false,
+          allowClipboardFallback: isAccessibilitySkipped(),
+        });
+        toast({
+          title: "已重新粘贴",
+          description: "如果目标输入框没有收到，请先点一下输入框，再点这条记录的粘贴按钮。",
+          variant: "success",
+          duration: 2600,
+        });
+      } catch {
+        await navigator.clipboard.writeText(text);
+        toast({
+          title: "已复制到剪贴板",
+          description: "当前没有可粘贴的输入位置，文本已保留，放好光标后可直接粘贴。",
+          variant: "default",
+          duration: 5000,
+        });
+      }
+    },
+    [toast]
+  );
+
+  const deleteTranscription = useCallback(
+    async (id: number) => {
+      showConfirmDialog({
+        title: t("controlPanel.history.deleteTitle"),
+        description: t("controlPanel.history.deleteDescription"),
+        onConfirm: async () => {
+          try {
+            const result = await window.electronAPI.deleteTranscription(id);
+            if (result.success) {
+              removeFromStore(id);
+              syncService.syncAll().catch(console.error);
+            } else {
+              showAlertDialog({
+                title: t("controlPanel.history.couldNotDeleteTitle"),
+                description: t("controlPanel.history.couldNotDeleteDescription"),
+              });
+            }
+          } catch {
+            showAlertDialog({
+              title: t("controlPanel.history.couldNotDeleteTitle"),
+              description: t("controlPanel.history.couldNotDeleteDescriptionGeneric"),
+            });
+          }
+        },
+        variant: "destructive",
+      });
+    },
+    [showConfirmDialog, showAlertDialog, t]
+  );
+
+  const clearAllTranscriptions = useCallback(() => {
+    showConfirmDialog({
+      title: t("controlPanel.history.clearAllTitle"),
+      description: t("controlPanel.history.clearAllDescription"),
+      onConfirm: async () => {
+        try {
+          const result = await window.electronAPI.clearTranscriptions();
+          if (result.success) {
+            clearStore();
+            syncService.syncAll().catch(console.error);
+            toast({
+              title: t("controlPanel.history.clearAllSuccess"),
+              variant: "success",
+              duration: 2000,
+            });
+          } else {
+            showAlertDialog({
+              title: t("controlPanel.history.clearAllErrorTitle"),
+              description: t("controlPanel.history.clearAllErrorDescription"),
+            });
+          }
+        } catch {
+          showAlertDialog({
+            title: t("controlPanel.history.clearAllErrorTitle"),
+            description: t("controlPanel.history.clearAllErrorDescription"),
+          });
+        }
+      },
+      variant: "destructive",
+    });
+  }, [showConfirmDialog, showAlertDialog, toast, t]);
+
+  const showAudioInFolder = useCallback(
+    async (id: number) => {
+      try {
+        const result = await window.electronAPI.showAudioInFolder(id);
+        if (!result?.success) {
+          toast({
+            title: t("controlPanel.history.audioNotFound"),
+            variant: "destructive",
+          });
+        }
+      } catch {
+        toast({
+          title: t("controlPanel.history.audioNotFound"),
+          variant: "destructive",
+        });
+      }
+    },
+    [toast, t]
+  );
+
+  const retryTranscription = useCallback(
+    async (id: number) => {
+      try {
+        const s = useSettingsStore.getState();
+        const result = await window.electronAPI.retryTranscription(id, {
+          useLocalWhisper: s.useLocalWhisper,
+          localTranscriptionProvider: s.localTranscriptionProvider,
+          cloudTranscriptionMode: s.cloudTranscriptionMode,
+          cloudTranscriptionProvider: s.cloudTranscriptionProvider,
+          cloudTranscriptionModel: s.cloudTranscriptionModel,
+          cloudTranscriptionBaseUrl: s.cloudTranscriptionBaseUrl,
+          parakeetModel: s.parakeetModel,
+          whisperModel: s.whisperModel,
+          preferredLanguage: s.preferredLanguage,
+          transcriptionMode: s.transcriptionMode,
+          remoteTranscriptionType: s.remoteTranscriptionType,
+          remoteTranscriptionUrl: s.remoteTranscriptionUrl,
+        });
+        if (result.success && result.transcription) {
+          const rawText = result.transcription.text;
+          let finalTranscription = result.transcription;
+
+          // Apply AI reasoning if enabled
+          if (useCleanupModel) {
+            try {
+              const [
+                { default: ReasoningService },
+                { getEffectiveCleanupModel, isCloudCleanupMode, getSettings },
+              ] = await Promise.all([
+                import("../services/ReasoningService"),
+                import("../stores/settingsStore"),
+              ]);
+              const model = getEffectiveCleanupModel();
+              const isCloud = isCloudCleanupMode();
+              if (model || isCloud) {
+                const agentName = localStorage.getItem("agentName") || null;
+                const reasonedText = await ReasoningService.processText(rawText, model, agentName, {
+                  disableThinking: getSettings().cleanupDisableThinking,
+                });
+                if (reasonedText && reasonedText !== rawText) {
+                  const updated = await window.electronAPI.updateTranscriptionText(
+                    id,
+                    reasonedText,
+                    rawText
+                  );
+                  if (updated.success && updated.transcription) {
+                    finalTranscription = updated.transcription;
+                  }
+                }
+              }
+            } catch {
+              // Reasoning failed — keep the raw STT result
+            }
+          }
+
+          updateInStore(finalTranscription);
+          toast({ title: t("controlPanel.history.retrySuccess") });
+        } else {
+          toast({
+            title: t("controlPanel.history.retryError"),
+            description: result.error,
+            variant: "destructive",
+          });
+        }
+      } catch {
+        toast({
+          title: t("controlPanel.history.retryError"),
+          variant: "destructive",
+        });
+      }
+    },
+    [toast, t, useCleanupModel]
+  );
+
+  const handleUpdateClick = async () => {
+    if (updateStatus.updateDownloaded) {
+      showConfirmDialog({
+        title: t("controlPanel.update.installTitle"),
+        description: t("controlPanel.update.installDescription"),
+        onConfirm: async () => {
+          try {
+            await installUpdate();
+          } catch (error) {
+            toast({
+              title: t("controlPanel.update.couldNotInstallTitle"),
+              description: t("controlPanel.update.couldNotInstallDescription"),
+              variant: "destructive",
+            });
+          }
+        },
+      });
+    } else if (updateStatus.updateAvailable && !isDownloading) {
+      try {
+        await downloadUpdate();
+      } catch (error) {
+        toast({
+          title: t("controlPanel.update.couldNotDownloadTitle"),
+          description: t("controlPanel.update.couldNotDownloadDescription"),
+          variant: "destructive",
+        });
+      }
+    }
+  };
+
+  const getUpdateButtonContent = () => {
+    if (isInstalling) {
+      return (
+        <>
+          <Loader2 size={14} className="animate-spin" />
+          <span>{t("controlPanel.update.installing")}</span>
+        </>
+      );
+    }
+    if (isDownloading) {
+      return (
+        <>
+          <Loader2 size={14} className="animate-spin" />
+          <span>{Math.round(downloadProgress)}%</span>
+        </>
+      );
+    }
+    if (updateStatus.updateDownloaded) {
+      return (
+        <>
+          <RefreshCw size={14} />
+          <span>{t("controlPanel.update.installButton")}</span>
+        </>
+      );
+    }
+    if (updateStatus.updateAvailable) {
+      return (
+        <>
+          <Download size={14} />
+          <span>{t("controlPanel.update.availableButton")}</span>
+        </>
+      );
+    }
+    return null;
+  };
+
+  return (
+    <div className="h-screen bg-background flex flex-col">
+      <MeetingRecordingMount />
+      <MeetingRecordingPill
+        activeView={activeView}
+        activeNoteId={activeNoteId}
+        onReturnToNote={() => {
+          setActiveView("home");
+          setActiveFolderId(recordingFolderId);
+          setActiveNoteId(recordingNoteId);
+        }}
+      />
+      <ConfirmDialog
+        open={confirmDialog.open}
+        onOpenChange={hideConfirmDialog}
+        title={confirmDialog.title}
+        description={confirmDialog.description}
+        onConfirm={confirmDialog.onConfirm}
+        variant={confirmDialog.variant}
+      />
+
+      <AlertDialog
+        open={alertDialog.open}
+        onOpenChange={hideAlertDialog}
+        title={alertDialog.title}
+        description={alertDialog.description}
+        onOk={() => {}}
+      />
+
+      <UpgradePrompt
+        open={showUpgradePrompt}
+        onOpenChange={setShowUpgradePrompt}
+        wordsUsed={limitData?.wordsUsed}
+        limit={limitData?.limit}
+      />
+
+      <PostMigrationOnboarding
+        open={showPostMigration}
+        onOpenChange={setShowPostMigration}
+        onDone={dismissPostMigrationPermanently}
+      />
+
+      {showSettings && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={showSettings}
+            onOpenChange={(open) => {
+              setShowSettings(open);
+              if (!open) setSettingsSection(undefined);
+            }}
+            initialSection={settingsSection}
+          />
+        </Suspense>
+      )}
+
+      {showReferrals && (
+        <Suspense fallback={null}>
+          <ReferralModal open={showReferrals} onOpenChange={setShowReferrals} />
+        </Suspense>
+      )}
+
+      {WORKSPACES_ENABLED && (
+        <AcceptInvitationModal
+          token={invitationToken}
+          onClose={() => setInvitationToken(null)}
+          isSignedIn={isSignedIn}
+          onSignIn={() => {
+            setInvitationToken(null);
+          }}
+        />
+      )}
+
+      {showSearch && (
+        <Suspense fallback={null}>
+          <CommandSearch
+            open={showSearch}
+            onOpenChange={setShowSearch}
+            transcriptions={history}
+            onNoteSelect={(id, folderId) => {
+              if (folderId) setActiveFolderId(folderId);
+              setActiveNoteId(id);
+              setActiveView("home");
+            }}
+            onTranscriptSelect={() => {
+              setActiveView("home");
+            }}
+          />
+        </Suspense>
+      )}
+
+      <div className="flex flex-1 overflow-hidden">
+        <div
+          className="shrink-0 overflow-hidden transition-[width] duration-300 ease-out"
+          style={{ width: isSidePanelLayout ? 0 : undefined }}
+        >
+          <ControlPanelSidebar
+            activeView={activeView}
+            onViewChange={setActiveView}
+            onOpenSearch={() => setShowSearch(true)}
+            onOpenSettings={() => {
+              setSettingsSection(undefined);
+              setShowSettings(true);
+            }}
+            onOpenReferrals={() => setShowReferrals(true)}
+            onUpgrade={() => {
+              setSettingsSection("plansBilling");
+              setShowSettings(true);
+            }}
+            isOverLimit={usage?.isOverLimit ?? false}
+            userName={user?.name}
+            userEmail={user?.email}
+            userImage={user?.image}
+            isSignedIn={isSignedIn}
+            authLoaded={authLoaded}
+            isProUser={!!(usage?.isSubscribed || usage?.isTrial)}
+            usageLoaded={usage?.hasLoaded ?? false}
+            updateAction={
+              !updateStatus.isDevelopment &&
+              (updateStatus.updateAvailable ||
+                updateStatus.updateDownloaded ||
+                isDownloading ||
+                isInstalling) ? (
+                <Button
+                  variant={updateStatus.updateDownloaded ? "default" : "outline"}
+                  size="sm"
+                  onClick={handleUpdateClick}
+                  disabled={isInstalling || isDownloading}
+                  className="gap-1.5 text-xs w-full h-7"
+                >
+                  {getUpdateButtonContent()}
+                </Button>
+              ) : undefined
+            }
+          />
+        </div>
+        <main className="flex-1 flex flex-col overflow-hidden">
+          <div
+            className="flex items-center justify-between w-full h-10 shrink-0"
+            style={{ WebkitAppRegion: "drag" } as React.CSSProperties}
+          >
+            {isSidePanelLayout && (
+              <div
+                className={platform === "darwin" ? "ml-[84px] mt-[16px]" : "ml-2"}
+                style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+              >
+                <Button
+                  variant="outline-flat"
+                  size="sm"
+                  onClick={handleExitMeetingMode}
+                  className="h-7 px-2.5 pl-1.5 gap-1"
+                >
+                  <ChevronLeft size={14} strokeWidth={1.8} />
+                  {t("controlPanel.backToNotes")}
+                </Button>
+              </div>
+            )}
+            <div className="flex-1" />
+            {platform !== "darwin" && (
+              <div className="pr-1" style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}>
+                <WindowControls />
+              </div>
+            )}
+          </div>
+          <div className="flex-1 overflow-y-auto pt-1">
+            {usage?.isPastDue && activeView === "home" && (
+              <div className="max-w-3xl mx-auto w-full mb-3">
+                <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 p-3">
+                  <div className="flex items-start gap-3">
+                    <div className="shrink-0 w-8 h-8 rounded-md bg-amber-100 dark:bg-amber-900/50 flex items-center justify-center">
+                      <AlertTriangle size={16} className="text-amber-600 dark:text-amber-400" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-xs font-medium text-amber-900 dark:text-amber-200 mb-0.5">
+                        {t("controlPanel.billing.pastDueTitle")}
+                      </p>
+                      <p className="text-xs text-amber-700 dark:text-amber-300/80 mb-2">
+                        {t("controlPanel.billing.bannerDescription", {
+                          limit: usage.limit.toLocaleString(),
+                        })}
+                      </p>
+                      <Button
+                        variant="default"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() => {
+                          setSettingsSection("account");
+                          setShowSettings(true);
+                        }}
+                      >
+                        {t("controlPanel.billing.updatePayment")}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+            {(gpuAccelAvailable.cuda || gpuAccelAvailable.vulkan) &&
+              activeView === "home" &&
+              !gpuBannerDismissed && (
+                <div className="max-w-3xl mx-auto w-full mb-3">
+                  <div className="rounded-lg border border-primary/20 dark:border-primary/15 bg-primary/5 p-3">
+                    <div className="flex items-start gap-3">
+                      <div className="shrink-0 w-8 h-8 rounded-md bg-primary/10 dark:bg-primary/15 flex items-center justify-center">
+                        <Zap size={16} className="text-primary" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs font-medium text-foreground mb-0.5">
+                          {t("controlPanel.gpu.bannerTitle")}
+                        </p>
+                        <p className="text-xs text-muted-foreground mb-2">
+                          {t("controlPanel.gpu.bannerDescription")}
+                        </p>
+                        <div className="flex items-center gap-3">
+                          <Button
+                            variant="default"
+                            size="sm"
+                            className="h-7 text-xs"
+                            onClick={() => {
+                              setSettingsSection(
+                                gpuAccelAvailable.cuda ? "transcription" : "intelligence"
+                              );
+                              setShowSettings(true);
+                            }}
+                          >
+                            {t("controlPanel.gpu.enableButton")}
+                          </Button>
+                          <button
+                            onClick={() => {
+                              setGpuBannerDismissed(true);
+                              localStorage.setItem("gpuBannerDismissedUnified", "true");
+                            }}
+                            className="text-xs text-muted-foreground hover:text-foreground transition-colors"
+                          >
+                            {t("controlPanel.gpu.dismissButton")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+            )}
+            {activeView === "home" && (
+              <div className="max-w-3xl mx-auto w-full mb-3">
+                <div className="rounded-lg border border-border/60 bg-card/70 p-3 shadow-sm">
+                  <div className="mb-2 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-foreground">VoiceShell 连接状态</p>
+                      <p className="text-xs text-muted-foreground">
+                        F8 可全局开始/停止；识别结果会保留到剪贴板和历史记录。
+                      </p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => {
+                        refreshVoiceShellRuntime();
+                        refreshInputDeviceStatus();
+                      }}
+                    >
+                      刷新
+                    </Button>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    <div className="rounded-md border border-border/50 bg-background/55 px-3 py-2">
+                      <div className="mb-1 flex items-center gap-2 text-xs font-medium">
+                        <Bluetooth
+                          size={14}
+                          className={
+                            inputDeviceStatus.hasBluetoothInput ? "text-primary" : "text-muted-foreground"
+                          }
+                        />
+                        <span>{inputDeviceStatus.label}</span>
+                      </div>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {inputDeviceStatus.detail || "连接 TS One Tip 后会显示在这里"}
+                      </p>
+                    </div>
+                    <div className="rounded-md border border-border/50 bg-background/55 px-3 py-2">
+                      <div className="mb-1 flex items-center gap-2 text-xs font-medium">
+                        {voiceShellRuntime.gatewayOnline ? (
+                          <CheckCircle2 size={14} className="text-emerald-500" />
+                        ) : (
+                          <AlertTriangle size={14} className="text-amber-500" />
+                        )}
+                        <span>{voiceShellRuntime.gatewayOnline ? "VoiceShell 服务在线" : "VoiceShell 服务连接中"}</span>
+                      </div>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {voiceShellRuntime.streamingEnabled ? "已请求 WebSocket 路径" : "当前使用整段识别路径"}
+                      </p>
+                    </div>
+                    <div className="rounded-md border border-border/50 bg-background/55 px-3 py-2">
+                      <div className="mb-1 flex items-center gap-2 text-xs font-medium">
+                        {voiceShellRuntime.gpuOnline ? (
+                          <Volume2 size={14} className="text-emerald-500" />
+                        ) : (
+                          <PlugZap size={14} className="text-muted-foreground" />
+                        )}
+                        <span>{voiceShellRuntime.gpuOnline ? "GPU/VoxCPM 可用" : "声音克隆暂未开放"}</span>
+                      </div>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {voiceShellRuntime.gpuOnline
+                          ? "4090 已在线，可测试克隆输出"
+                          : "内测期按 4090 开机窗口开放"}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+            {activeView === "home" && (
+              <VoiceShellActivationCard
+                onOpenSettings={(section) => {
+                  setSettingsSection(section);
+                  setShowSettings(true);
+                }}
+              />
+            )}
+            {activeView === "home" && (
+              <HistoryView
+                history={history}
+                isLoading={isLoading}
+                hotkey={hotkey}
+                showCloudMigrationBanner={showCloudMigrationBanner}
+                setShowCloudMigrationBanner={setShowCloudMigrationBanner}
+                aiCTADismissed={aiCTADismissed}
+                setAiCTADismissed={setAiCTADismissed}
+                useCleanupModel={useCleanupModel}
+                copyToClipboard={copyToClipboard}
+                pasteToCursor={pasteToCursor}
+                deleteTranscription={deleteTranscription}
+                clearAllTranscriptions={clearAllTranscriptions}
+                onShowAudioInFolder={showAudioInFolder}
+                onRetryTranscription={retryTranscription}
+                onOpenSettings={(section) => {
+                  setSettingsSection(section);
+                  setShowSettings(true);
+                }}
+              />
+            )}
+            {activeView === "dictionary" && (
+              <Suspense fallback={null}>
+                <DictionaryView />
+              </Suspense>
+            )}
+          </div>
+        </main>
+      </div>
+      <BackgroundActionToastListener />
+    </div>
+  );
+}

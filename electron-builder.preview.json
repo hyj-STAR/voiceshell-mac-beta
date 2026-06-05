@@ -1,0 +1,12 @@
+{
+  "extends": "./electron-builder.json",
+  "electronDist": "node_modules/electron/dist",
+  "npmRebuild": false,
+  "win": {
+    "target": [],
+    "icon": "src/assets/icon.ico",
+    "azureSignOptions": null,
+    "signAndEditExecutable": false
+  },
+  "publish": null
+}
